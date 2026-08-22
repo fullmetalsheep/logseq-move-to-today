@@ -26,16 +26,54 @@ async function getTodayPageName() {
  */
 async function findOrCreateHeading(pageName, headingText) {
   const pageBlocks = await logseq.Editor.getPageBlocksTree(pageName);
-  
+
   // Search top-level blocks for the matching heading
   for (let block of pageBlocks) {
     if (block.content && block.content.startsWith(headingText)) {
       return block;
     }
   }
-  
+
   // If not found, insert it at the bottom of the page
   return await logseq.Editor.insertBlock(pageName, headingText, { isPageBlock: true });
+}
+
+/**
+ * Climb the block tree looking for the nearest ancestor that is a Markdown
+ * heading. 
+ */
+async function findHeadingAncestor(block) {
+  try {
+    let currentBlock = block;
+
+    while (currentBlock && currentBlock.parent && currentBlock.parent.id) {
+      currentBlock = await logseq.Editor.getBlock(currentBlock.parent.id);
+
+      // If we hit the top of the tree (the page), break out safely
+      if (!currentBlock) break;
+
+      // Check if the parent block starts with Markdown heading syntax (#)
+      if (currentBlock.content && /^#+\s/.test(currentBlock.content)) {
+        return currentBlock.content.split('\n')[0]; // Extract just the header line
+      }
+    }
+  } catch (err) {
+    console.error('Move to Today: heading lookup failed, treating block as heading-less.', err);
+  }
+  return null;
+}
+
+async function moveBlockToBottomOfPage(pageName, blockUuid) {
+  const pageBlocks = await logseq.Editor.getPageBlocksTree(pageName);
+  if (pageBlocks.length > 0) {
+    const lastBlock = pageBlocks[pageBlocks.length - 1];
+    await logseq.Editor.moveBlock(blockUuid, lastBlock.uuid);
+  } else {
+    // Handle completely empty journal page
+    const dummy = await logseq.Editor.insertBlock(pageName, "", { isPageBlock: true });
+    await logseq.Editor.moveBlock(blockUuid, dummy.uuid);
+    await logseq.Editor.removeBlock(dummy.uuid);
+  }
 }
 
 /**
@@ -53,23 +91,8 @@ async function main() {
       return;
     }
 
-    // 2. Climb the tree to find the immediate parent markdown header
-    let headingText = null;
-    let currentBlock = block;
-    
-    // SAFEGUARD ADDED: Ensure currentBlock exists before checking parent
-    while (currentBlock && currentBlock.parent && currentBlock.parent.id) {
-      currentBlock = await logseq.Editor.getBlock(currentBlock.parent.id);
-      
-      // If we hit the top of the tree (the page), break out safely
-      if (!currentBlock) break;
-
-      // Check if the parent block starts with Markdown heading syntax (#)
-      if (currentBlock.content && /^#+\s/.test(currentBlock.content)) {
-        headingText = currentBlock.content.split('\n')[0]; // Extract just the header line
-        break;
-      }
-    }
+    // 2. Look for a heading ancestor; any block without one is heading-less
+    const headingText = await findHeadingAncestor(block);
 
     // 3. Move the block
     if (headingText) {
@@ -77,19 +100,10 @@ async function main() {
       const targetHeading = await findOrCreateHeading(todayPageName, headingText);
       await logseq.Editor.moveBlock(block.uuid, targetHeading.uuid, { children: true });
     } else {
-      // Standard: Move to the bottom of today's page if no header is found
-      const pageBlocks = await logseq.Editor.getPageBlocksTree(todayPageName);
-      if (pageBlocks.length > 0) {
-        const lastBlock = pageBlocks[pageBlocks.length - 1];
-        await logseq.Editor.moveBlock(block.uuid, lastBlock.uuid, { sibling: true });
-      } else {
-        // Handle completely empty journal page
-        const dummy = await logseq.Editor.insertBlock(todayPageName, "", { isPageBlock: true });
-        await logseq.Editor.moveBlock(block.uuid, dummy.uuid, { sibling: true });
-        await logseq.Editor.removeBlock(dummy.uuid);
-      }
+      // No heading found: just drop it at the bottom of today's page
+      await moveBlockToBottomOfPage(todayPageName, block.uuid);
     }
-    
+
     logseq.UI.showMsg("Block moved to Today!", "success");
   });
 }
